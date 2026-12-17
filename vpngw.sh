@@ -1,27 +1,28 @@
 #!/bin/bash
-# vpngw — 让 macOS「互联网共享」下的设备全部走本机 VPN（任意 utun 类 VPN，Clash 系自动识别）
+# vpngw - route every device behind macOS Internet Sharing through this Mac's VPN
+#         (any utun-based VPN; Clash-family clients are detected automatically)
 #
-# 用法：
-#   vpngw.sh start      加载规则（默认）
-#   vpngw.sh stop       移除规则
-#   vpngw.sh status     查看状态
-#   vpngw.sh rules      只打印将要加载的规则（不需要 root）
-#   vpngw.sh install    安装为开机自启的系统服务（自动检测并重载规则）
-#   vpngw.sh uninstall  卸载系统服务并移除规则
-#   vpngw.sh watch      前台循环检测（系统服务内部使用）
+# Usage:
+#   vpngw.sh start      load the rules (default)
+#   vpngw.sh stop       remove the rules
+#   vpngw.sh status     show status
+#   vpngw.sh rules      print the rules that would be loaded (no root needed)
+#   vpngw.sh install    install a boot-time service that keeps the rules loaded
+#   vpngw.sh uninstall  remove the service and the rules
+#   vpngw.sh watch      foreground loop used by the service
 #
-# 前提：已在「系统设置 → 通用 → 共享 → 互联网共享」中开启共享，
-#       并且 VPN 已连接（Clash 系客户端需使用 TUN 或「System proxy+TUN」模式）。
+# Requires: Internet Sharing turned on (System Settings > General > Sharing),
+#           and the VPN connected (Clash-family clients in TUN or System proxy+TUN mode).
 
 set -u
 
 ANCHOR="com.apple/100.vpngw"
-CLASH_TUN_ADDR="198.18.0.1"         # Clash 系客户端 TUN 的默认地址
-DNS_PORT="${VPNGW_DNS_PORT:-1053}"  # 本机 DNS（Clash）监听端口；没有在监听时改用公共 DNS
-DNS_UPSTREAM="${VPNGW_DNS_UPSTREAM:-1.1.1.1}"  # 公共 DNS，查询本身也走 VPN
-FORCE_TUN="${VPNGW_TUN:-}"          # 手动指定 VPN 网卡，例如 utun5
-BRIDGE="${VPNGW_BRIDGE:-bridge100}" # 互联网共享创建的网桥
-INTERVAL=15                    # watch 模式检测间隔（秒）
+CLASH_TUN_ADDR="198.18.0.1"         # default TUN address of Clash-family clients
+DNS_PORT="${VPNGW_DNS_PORT:-1053}"  # local DNS (Clash) port; falls back to public DNS if nothing listens
+DNS_UPSTREAM="${VPNGW_DNS_UPSTREAM:-1.1.1.1}"  # public DNS, queried through the VPN
+FORCE_TUN="${VPNGW_TUN:-}"          # force a VPN interface, e.g. utun5
+BRIDGE="${VPNGW_BRIDGE:-bridge100}" # bridge created by Internet Sharing
+INTERVAL=15                    # watch interval in seconds
 
 LABEL="local.vpngw"
 INSTALL_PATH="/usr/local/sbin/vpngw"
@@ -36,12 +37,12 @@ ts()   { date '+%F %T'; }
 
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
-    say "需要管理员权限，请输入本机登录密码："
+    say "Administrator rights required. Enter your login password:"
     exec sudo /bin/bash "$0" "$@"
   fi
 }
 
-# 找到 VPN 的虚拟网卡：手动指定 > Clash 的 198.18.0.1 > 去往公网的路由所在的 utun/ipsec/ppp
+# Find the VPN interface: VPNGW_TUN > utun with 198.18.0.1 (Clash) > utun/ipsec/ppp carrying the route to the internet
 find_tun() {
   if [ -n "$FORCE_TUN" ]; then echo "$FORCE_TUN"; return; fi
   local i
@@ -55,7 +56,7 @@ find_tun() {
   echo "$i"
 }
 
-# VPN 网卡上的下一跳：路由表里的网关 > 网卡对端地址 > 网卡自身地址
+# Next hop on the VPN interface: route gateway > peer address > own address
 tun_gw() {
   local tun="$1" gw
   gw=$(route -n get -ifscope "$tun" 8.8.8.8 2>/dev/null | awk '/gateway:/{print $2}')
@@ -63,17 +64,17 @@ tun_gw() {
   ifconfig "$tun" 2>/dev/null | awk '$1=="inet"{ if ($3=="-->") print $4; else print $2; exit }'
 }
 
-# 本机是否有程序在监听 DNS_PORT（Clash 系客户端的 DNS）
+# Is something (Clash DNS) listening on DNS_PORT?
 local_dns_up() {
   netstat -an -p udp 2>/dev/null | awk -v p=".$DNS_PORT" '{ if (substr($4, length($4)-length(p)+1) == p) f=1 } END { exit !f }'
 }
 
-# 网桥的 IPv4 地址（如 192.168.2.1）
+# IPv4 address of the bridge, e.g. 192.168.2.1
 bridge_ip() {
   ifconfig "$BRIDGE" 2>/dev/null | awk '$1=="inet"{print $2; exit}'
 }
 
-# 网桥所在网段（按 /24 处理，互联网共享默认就是 /24）
+# Bridge subnet (Internet Sharing always uses a /24)
 bridge_net() {
   local ip; ip=$(bridge_ip)
   [ -n "$ip" ] && printf '%s.0/24\n' "${ip%.*}"
@@ -90,24 +91,24 @@ pass in quick on $BRIDGE route-to ($tun $gw) inet from $bnet to ! <vpngw_local> 
 EOF
 }
 
-# 检查前提，成功时设置 TUN/BIP/BNET
+# Check prerequisites; sets TUN/GW/BIP/BNET/DNSMODE
 precheck() {
   TUN=$(find_tun); BIP=$(bridge_ip); BNET=$(bridge_net); GW=""
   [ -n "$TUN" ] && GW=$(tun_gw "$TUN")
   if local_dns_up; then DNSMODE=local; else DNSMODE=upstream; fi
   local bad=0
   if [ -z "$BIP" ]; then
-    err "没找到 $BRIDGE：请先在 系统设置 → 通用 → 共享 中打开「互联网共享」"; bad=1
+    err "$BRIDGE not found: turn on Internet Sharing in System Settings > General > Sharing"; bad=1
   fi
   if [ -z "$TUN" ]; then
-    err "没找到 VPN 网卡：请确认 VPN 已连接（Clash 系需开 TUN 模式），或用 VPNGW_TUN=utunN 手动指定"; bad=1
+    err "VPN interface not found: make sure the VPN is connected (TUN mode for Clash clients), or set VPNGW_TUN=utunN"; bad=1
   elif [ -z "$GW" ]; then
-    err "VPN 网卡 $TUN 没有 IPv4 地址，无法转发"; bad=1
+    err "VPN interface $TUN has no IPv4 address, cannot forward"; bad=1
   fi
   return $bad
 }
 
-# 当前已加载的规则里用的是哪个 utun（没有则为空）
+# utun used by the currently loaded rules (empty if none)
 loaded_tun() {
   pfctl -a "$ANCHOR" -sr 2>/dev/null | sed -n 's/.*route-to (\(utun[0-9]*\) .*/\1/p' | head -1
 }
@@ -120,60 +121,60 @@ do_start() {
   rm -f "$f"
   pfctl -E >/dev/null 2>&1
   if [ "$(loaded_tun)" = "$TUN" ]; then
-    if [ "$DNSMODE" = local ]; then ok "已生效：$BNET 的流量 → $TUN（VPN），DNS → 本机 $DNS_PORT 端口"
-    else ok "已生效：$BNET 的流量 → $TUN（VPN），DNS → $DNS_UPSTREAM（经 VPN）"; fi
+    if [ "$DNSMODE" = local ]; then ok "Active: $BNET traffic -> $TUN (VPN), DNS -> local port $DNS_PORT"
+    else ok "Active: $BNET traffic -> $TUN (VPN), DNS -> $DNS_UPSTREAM (via VPN)"; fi
     return 0
   fi
-  err "规则加载失败，请运行 status 查看"
+  err "Failed to load the rules, run status for details"
   return 1
 }
 
 do_stop() {
   pfctl -a "$ANCHOR" -F all >/dev/null 2>&1
-  ok "已移除规则（互联网共享本身不受影响，设备会恢复为不走 VPN）"
+  ok "Rules removed (Internet Sharing stays on; devices no longer use the VPN)"
 }
 
 do_status() {
   local tun bip lt
   tun=$(find_tun); bip=$(bridge_ip)
-  say "== VPN 网关状态"
-  [ -n "$bip" ] && ok "互联网共享：已开启（$BRIDGE $bip）" || warn "互联网共享：未开启"
-  [ -n "$tun" ] && ok "VPN 网卡：$tun（下一跳 $(tun_gw "$tun")）" || warn "VPN 网卡：未找到，VPN 可能没连（Clash 系需开 TUN 模式）"
+  say "== VPN gateway status"
+  [ -n "$bip" ] && ok "Internet Sharing: on ($BRIDGE $bip)" || warn "Internet Sharing: off"
+  [ -n "$tun" ] && ok "VPN interface: $tun (next hop $(tun_gw "$tun"))" || warn "VPN interface: not found, VPN may be disconnected (TUN mode for Clash clients)"
   if [ "$(id -u)" -eq 0 ]; then
     lt=$(loaded_tun)
-    if [ -z "$lt" ]; then warn "转发规则：未加载"
-    elif [ "$lt" = "$tun" ]; then ok "转发规则：已加载（→ $lt）"
-    else warn "转发规则：指向 $lt，但当前 TUN 是 ${tun:-无}，需要重新 start"; fi
+    if [ -z "$lt" ]; then warn "Forwarding rules: not loaded"
+    elif [ "$lt" = "$tun" ]; then ok "Forwarding rules: loaded (-> $lt)"
+    else warn "Forwarding rules: point to $lt but the VPN is on ${tun:-none}, run start again"; fi
   else
-    say "  （规则加载情况需要 sudo 才能查看）"
+    say "  (run with sudo to see whether the rules are loaded)"
   fi
   if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-    ok "开机自启服务：已安装"
+    ok "Boot service: installed"
   else
-    say "  开机自启服务：未安装（可运行 install）"
+    say "  Boot service: not installed (run install)"
   fi
   if [ -n "$bip" ]; then
-    say "== 已连接设备"
+    say "== Connected devices"
     arp -an -i "$BRIDGE" 2>/dev/null | awk -v g="$bip" '{gsub(/[()]/,"",$2)} $2!=g && $2 !~ /^224\./ {print "  " $2 "  " $4}'
   fi
 }
 
 do_watch() {
-  say "$(ts) vpngw watch 启动，每 ${INTERVAL}s 检测一次"
+  say "$(ts) vpngw watch started, checking every ${INTERVAL}s"
   local last=""
   while true; do
     local tun bip state
     tun=$(find_tun); bip=$(bridge_ip)
     if [ -n "$tun" ] && [ -n "$bip" ]; then
       if [ "$(loaded_tun)" != "$tun" ]; then
-        say "$(ts) 规则缺失或 TUN 变化（当前 $tun），重新加载"
+        say "$(ts) rules missing or VPN interface changed (now $tun), reloading"
         do_start
       fi
       state="up:$tun:$bip"
     else
       state="wait:tun=${tun:-none}:bridge=${bip:-none}"
     fi
-    if [ "$state" != "$last" ]; then say "$(ts) 状态：$state"; last="$state"; fi
+    if [ "$state" != "$last" ]; then say "$(ts) state: $state"; last="$state"; fi
     sleep "$INTERVAL"
   done
 }
@@ -199,15 +200,15 @@ EOF
   chown root:wheel "$PLIST"; chmod 644 "$PLIST"
   launchctl bootout "system/$LABEL" >/dev/null 2>&1
   launchctl bootstrap system "$PLIST"
-  ok "已安装开机自启服务：$LABEL（日志 $LOG）"
-  say "  以后开机、VPN 重连、互联网共享开关后都会自动重新加载规则"
+  ok "Boot service installed: $LABEL (log: $LOG)"
+  say "  Rules are reloaded automatically after reboot, VPN reconnect, or Internet Sharing restart"
 }
 
 do_uninstall() {
   launchctl bootout "system/$LABEL" >/dev/null 2>&1
   rm -f "$PLIST" "$INSTALL_PATH"
   do_stop
-  ok "已卸载开机自启服务"
+  ok "Boot service removed"
 }
 
 cmd="${1:-start}"
@@ -223,5 +224,5 @@ case "$cmd" in
   watch)     need_root "$@"; do_watch ;;
   install)   need_root "$@"; do_install; do_start; do_status ;;
   uninstall) need_root "$@"; do_uninstall ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
 esac
