@@ -1,5 +1,20 @@
 # vpn-gateway
 
+Share a VPN connection with every device on a network, with nothing installed on those devices.
+
+| Platform | How | Guide |
+|---|---|---|
+| macOS | Internet Sharing (Wi-Fi or Ethernet) + pf rules | This page |
+| Linux (Ubuntu) | A box with several Ethernet ports acts as a router: WAN port in, LAN ports out | [linux/README.md](linux/README.md) |
+
+Linux one-line install (run over SSH as a normal user):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lm2343635/vpn-gateway/main/linux/install.sh | bash
+```
+
+## macOS
+
 Turn a Mac into a VPN gateway. The Mac stays connected to a VPN, and macOS's built-in Internet Sharing hands out Wi-Fi or wired network to other devices. Every device that joins goes through the VPN automatically, with nothing installed on the device.
 
 ## Which VPNs work

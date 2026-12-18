@@ -1,0 +1,461 @@
+#!/bin/bash
+# vpngw-linux - turn an Ubuntu box into a LAN gateway behind the 5UF VPN client.
+#
+# Usage (as your normal user, NOT with sudo; it asks for sudo itself):
+#   vpngw-linux install      install everything (packages, 5UF, LAN, autostart)
+#   vpngw-linux status       show the gateway status
+#   vpngw-linux lan          (re)apply only the LAN configuration
+#   vpngw-linux autostart    (re)apply only the 5UF autostart services
+#   vpngw-linux restart-vpn  restart the 5UF client (e.g. after changing the WAN port)
+#   vpngw-linux uninstall    remove the LAN configuration and autostart services
+#
+# Settings (environment variables, or saved in /etc/vpngw-linux.conf after the first install):
+#   WAN_IF="enp1s0f0"  LAN_IFS="enp1s0f1 enp1s0f2"  LAN_IP="192.168.50.1"
+#   FALLBACK_DNS="223.5.5.5"  FIVEUF_DEB_URL="https://..."
+set -euo pipefail
+
+SELF="/usr/local/bin/vpngw-linux"
+CONF="/etc/vpngw-linux.conf"
+
+# ---------- settings ----------
+_ENV_WAN_IF="${WAN_IF:-}"; _ENV_LAN_IFS="${LAN_IFS:-}"; _ENV_LAN_IP="${LAN_IP:-}"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+WAN_IF="${_ENV_WAN_IF:-${WAN_IF:-}}"
+LAN_IFS="${_ENV_LAN_IFS:-${LAN_IFS:-}}"
+LAN_IP="${_ENV_LAN_IP:-${LAN_IP:-192.168.50.1}}"
+FALLBACK_DNS="${FALLBACK_DNS:-223.5.5.5}"
+CLASH_DNS="127.0.0.1#1053"
+WAN_METRIC=50
+BR="br0"
+DISPLAY_NUM=":99"
+VNC_PORT=5900
+
+# Official 5UF download links (https://www.5ufclub.com/download_app)
+FIVEUF_DEB_AMD64="https://www.5ufclub.com/file_download?id=02Whk"
+FIVEUF_DEB_ARM64="https://www.5ufclub.com/file_download?id=YBJcZ"
+
+CORE="/usr/share/wufclub/5UFClashCore"
+APP="/usr/share/wufclub/wufclub"
+APP_DATA="com.top.wuf.wufclub"
+
+NETPLAN_FILE="/etc/netplan/60-vpngw-lan.yaml"
+NETWORKD_DROPIN="/etc/systemd/networkd.conf.d/10-vpngw-keep-foreign.conf"
+SYSCTL_FILE="/etc/sysctl.d/99-vpngw.conf"
+DNSMASQ_FILE="/etc/dnsmasq.d/vpngw-lan.conf"
+NFT_FILE="/etc/vpngw-lan.nft"
+NFT_UNIT="/etc/systemd/system/vpngw-nat.service"
+
+# ---------- helpers ----------
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '\033[32m✔\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
+die()  { printf '\033[31m✘\033[0m %s\n' "$*" >&2; exit 1; }
+
+ask() { # ask "question" "default" -> answer (reads the terminal even when piped)
+  local q="$1" d="$2" a=""
+  if [ -r /dev/tty ]; then
+    printf '%s [%s]: ' "$q" "$d" > /dev/tty
+    IFS= read -r a < /dev/tty || true
+  fi
+  printf '%s' "${a:-$d}"
+}
+
+physical_ifs() { # wired/wireless NICs backed by a real device
+  local i
+  for i in /sys/class/net/*; do
+    i="${i##*/}"
+    [ -e "/sys/class/net/$i/device" ] || continue
+    case "$i" in br*|docker*|veth*|virbr*|tun*|tap*|utun*) continue ;; esac
+    echo "$i"
+  done
+}
+
+if_info() {
+  local i="$1" sp drv mac st
+  sp="$(cat "/sys/class/net/$i/speed" 2>/dev/null || true)"; { [ -z "$sp" ] || [ "$sp" -lt 0 ] 2>/dev/null; } && sp="?"
+  drv="$(basename "$(readlink -f "/sys/class/net/$i/device/driver" 2>/dev/null)" 2>/dev/null || echo ?)"
+  mac="$(cat "/sys/class/net/$i/address" 2>/dev/null)"
+  st="$(cat "/sys/class/net/$i/operstate" 2>/dev/null)"
+  printf '  %-12s %-17s driver=%-8s link=%-5s speed=%sMb/s\n' "$i" "$mac" "$drv" "$st" "$sp"
+}
+
+pick_interfaces() {
+  local all def_wan def_lan i
+  all="$(physical_ifs | tr '\n' ' ')"
+  [ -n "$all" ] || die "No network interfaces found"
+  def_wan="${WAN_IF:-$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')}"
+  if [ -z "$LAN_IFS" ]; then
+    def_lan=""; for i in $all; do [ "$i" != "$def_wan" ] && def_lan="$def_lan $i"; done
+    def_lan="${def_lan# }"
+  else def_lan="$LAN_IFS"; fi
+  say "Network interfaces on this machine:"
+  for i in $all; do if_info "$i"; done
+  say ""
+  say "WAN = the port connected to your router/modem. LAN = ports for the devices that should use the VPN."
+  say "Tip: use a gigabit port for the WAN. Ports that are down show no link light until configured."
+  WAN_IF="$(ask "WAN interface" "$def_wan")"
+  LAN_IFS="$(ask "LAN interface(s), space separated" "$def_lan")"
+  LAN_IP="$(ask "LAN gateway address" "$LAN_IP")"
+  for i in $WAN_IF $LAN_IFS; do [ -e "/sys/class/net/$i" ] || die "Interface $i not found"; done
+  for i in $LAN_IFS; do [ "$i" != "$WAN_IF" ] || die "$i cannot be both WAN and LAN"; done
+  [ -n "$LAN_IFS" ] || die "At least one LAN interface is required"
+  case "$LAN_IP" in *.*.*.*) ;; *) die "Invalid LAN address $LAN_IP" ;; esac
+}
+
+save_conf() {
+  sudo tee "$CONF" >/dev/null <<EOF
+# vpngw-linux settings (written by 'vpngw-linux install')
+WAN_IF="$WAN_IF"
+LAN_IFS="$LAN_IFS"
+LAN_IP="$LAN_IP"
+FALLBACK_DNS="$FALLBACK_DNS"
+EOF
+}
+
+# ---------- root steps (run through: sudo vpngw-linux _root <step> <user>) ----------
+root_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  # Desktop for remote desktop (xrdp needs xorgxrdp + Xorg; they are only "recommends")
+  apt-get install -y xfce4 xfce4-terminal dbus-x11 xrdp xorgxrdp xserver-xorg-core \
+                     xvfb x11vnc curl python3 nftables
+  adduser xrdp ssl-cert >/dev/null 2>&1 || true
+  systemctl restart xrdp || true
+}
+
+root_5uf() {
+  local url arch tmp
+  if ! dpkg -s vpn5uf >/dev/null 2>&1; then
+    arch="$(dpkg --print-architecture)"
+    case "$arch" in
+      amd64) url="${FIVEUF_DEB_URL:-$FIVEUF_DEB_AMD64}" ;;
+      arm64) url="${FIVEUF_DEB_URL:-$FIVEUF_DEB_ARM64}" ;;
+      *) die "Unsupported architecture $arch" ;;
+    esac
+    tmp="$(mktemp -d)"; chmod 755 "$tmp"
+    say "Downloading 5UF VPN ($arch) ..."
+    curl -fL --retry 3 -o "$tmp/5uf.deb" "$url"
+    dpkg-deb -I "$tmp/5uf.deb" >/dev/null || die "The download is not a valid .deb package"
+    chmod 644 "$tmp/5uf.deb"
+    apt-get install -y "$tmp/5uf.deb"
+    rm -rf "$tmp"
+  fi
+  # Let the core create the TUN device without a password prompt (as the 5UF FAQ describes)
+  chown root:root "$CORE" && chmod u+s,g+s,a+x "$CORE"
+  ok "5UF VPN $(dpkg-query -W -f='${Version}' vpn5uf) installed"
+}
+
+# Files from older hand-made setups (lan-gateway-setup.sh) that would clash with ours
+remove_legacy() {
+  if systemctl list-unit-files lan-gateway-nft.service >/dev/null 2>&1; then
+    systemctl disable --now lan-gateway-nft.service 2>/dev/null || true
+  fi
+  nft delete table ip lan_gateway 2>/dev/null || true
+  rm -f /etc/systemd/system/lan-gateway-nft.service /etc/lan-gateway.nft \
+        /etc/netplan/60-lan-bridge.yaml /etc/dnsmasq.d/lan-gateway.conf \
+        /etc/sysctl.d/99-lan-gateway.conf /etc/systemd/networkd.conf.d/10-keep-foreign.conf
+}
+
+root_lan() {
+  local i prefix lan_list
+  prefix="${LAN_IP%.*}"
+  remove_legacy
+  lan_list="$(echo "$LAN_IFS" | sed 's/ \+/, /g')"
+
+  # networkd must not delete the routes/rules 5UF adds when it restarts
+  mkdir -p "$(dirname "$NETWORKD_DROPIN")"
+  printf '[Network]\nManageForeignRoutingPolicyRules=no\nManageForeignRoutes=no\n' > "$NETWORKD_DROPIN"
+
+  {
+    echo "network:"
+    echo "  version: 2"
+    echo "  renderer: networkd"
+    echo "  ethernets:"
+    echo "    $WAN_IF:"
+    echo "      dhcp4: true"
+    echo "      dhcp4-overrides: {route-metric: $WAN_METRIC}"
+    echo "      optional: true"
+    for i in $LAN_IFS; do
+      echo "    $i: {dhcp4: false, dhcp6: false, link-local: []}"
+    done
+    echo "  bridges:"
+    echo "    $BR:"
+    echo "      interfaces: [$lan_list]"
+    echo "      addresses: [$LAN_IP/24]"
+    echo "      dhcp4: false"
+    echo "      dhcp6: false"
+    echo "      link-local: []"
+    echo "      ignore-carrier: true"
+    echo "      parameters: {stp: false, forward-delay: 0}"
+  } > "$NETPLAN_FILE"
+  chmod 600 "$NETPLAN_FILE"
+  netplan generate
+  systemctl daemon-reload
+  systemctl restart systemd-networkd
+  netplan apply
+
+  echo "net.ipv4.ip_forward=1" > "$SYSCTL_FILE"
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+  # Write the dnsmasq config before installing it, so it never binds port 53 on every interface
+  mkdir -p /etc/dnsmasq.d
+  cat > "$DNSMASQ_FILE" <<EOF
+interface=$BR
+except-interface=lo
+bind-dynamic
+no-resolv
+strict-order
+server=$CLASH_DNS
+server=$FALLBACK_DNS
+domain-needed
+bogus-priv
+cache-size=1000
+dhcp-authoritative
+dhcp-range=$prefix.100,$prefix.250,255.255.255.0,12h
+dhcp-option=option:router,$LAN_IP
+dhcp-option=option:dns-server,$LAN_IP
+EOF
+  dpkg -s dnsmasq >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y dnsmasq
+  systemctl enable dnsmasq >/dev/null 2>&1
+  systemctl restart dnsmasq
+
+  cat > "$NFT_FILE" <<EOF
+table ip vpngw
+delete table ip vpngw
+table ip vpngw {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $prefix.0/24 oifname != "$BR" masquerade
+  }
+  chain forward {
+    type filter hook forward priority mangle; policy accept;
+    tcp flags syn tcp option maxseg size set rt mtu
+  }
+}
+EOF
+  cat > "$NFT_UNIT" <<EOF
+[Unit]
+Description=vpngw LAN NAT rules
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f $NFT_FILE
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable vpngw-nat.service >/dev/null 2>&1
+  systemctl restart vpngw-nat.service
+  ok "LAN: $BR ($LAN_IFS) $LAN_IP/24, DHCP $prefix.100-250, WAN $WAN_IF"
+}
+
+root_linger() { loginctl enable-linger "$1"; }
+
+root_uninstall() {
+  systemctl disable --now vpngw-nat.service 2>/dev/null || true
+  nft delete table ip vpngw 2>/dev/null || true
+  rm -f "$NETPLAN_FILE" "$SYSCTL_FILE" "$DNSMASQ_FILE" "$NFT_FILE" "$NFT_UNIT" "$NETWORKD_DROPIN"
+  systemctl daemon-reload
+  systemctl disable --now dnsmasq 2>/dev/null || true
+  sysctl -w net.ipv4.ip_forward=0 >/dev/null
+  netplan apply
+  ip link del "$BR" 2>/dev/null || true
+  loginctl disable-linger "$1" 2>/dev/null || true
+  ok "LAN configuration removed"
+}
+
+# ---------- user steps ----------
+user_desktop() {
+  echo startxfce4 > "$HOME/.xsession"
+}
+
+user_vnc_password() {
+  mkdir -p "$HOME/.vnc"
+  if [ ! -s "$HOME/.vnc/passwd" ]; then
+    say "Choose a VNC password (6-8 characters). You will use it to see the 5UF window."
+    x11vnc -storepasswd "$HOME/.vnc/passwd" < /dev/tty > /dev/tty 2>&1
+  fi
+  chmod 600 "$HOME/.vnc/passwd"
+}
+
+stop_5uf() {
+  systemctl --user stop 5uf-vpn.service 2>/dev/null || true
+  pkill -TERM -x wufclub 2>/dev/null || true
+  local n; for n in 1 2 3 4 5; do pgrep -x wufclub >/dev/null || break; sleep 1; done
+  pkill -KILL -x wufclub 2>/dev/null || true
+  pkill -TERM -x 5UFClashCore 2>/dev/null || true
+  sleep 2
+}
+
+# Turn on "connect automatically when the app starts" and TUN in 5UF's own settings store.
+# 5UF regenerates config.json from shared_preferences.json, so both are patched. Never fails.
+patch_autorun() {
+  python3 -I - "$HOME/.local/share/$APP_DATA" <<'PY' || true
+import json, os, sys
+d = sys.argv[1]
+def fix(cfg):
+    a = cfg.setdefault("appSetting", {})
+    a["autoRun"] = True
+    a["silentLaunch"] = False
+    a["autoLaunch"] = False
+    tun = cfg.get("patchClashConfig", {}).get("tun")
+    if isinstance(tun, dict):
+        tun["enable"] = True
+    return cfg
+sp = os.path.join(d, "shared_preferences.json")
+if os.path.exists(sp):
+    p = json.load(open(sp))
+    if isinstance(p.get("flutter.config"), str):
+        p["flutter.config"] = json.dumps(fix(json.loads(p["flutter.config"])), ensure_ascii=False, separators=(",", ":"))
+        json.dump(p, open(sp, "w"), ensure_ascii=False)
+cj = os.path.join(d, "config.json")
+if os.path.exists(cj):
+    json.dump(fix(json.load(open(cj))), open(cj, "w"), ensure_ascii=False)
+PY
+}
+
+user_autostart() {
+  local u="$HOME/.config/systemd/user"
+  mkdir -p "$u"
+  cat > "$u/5uf-xvfb.service" <<EOF
+[Unit]
+Description=Virtual display $DISPLAY_NUM for 5UF VPN
+
+[Service]
+ExecStart=/usr/bin/Xvfb $DISPLAY_NUM -screen 0 1280x800x24 -nolisten tcp
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+  cat > "$u/5uf-vpn.service" <<EOF
+[Unit]
+Description=5UF VPN client on the virtual display
+Requires=5uf-xvfb.service
+After=5uf-xvfb.service network-online.target
+
+[Service]
+Environment=DISPLAY=$DISPLAY_NUM
+Environment=NO_AT_BRIDGE=1
+ExecStartPre=/bin/sleep 3
+ExecStartPre=-$SELF _patch-autorun
+ExecStart=$APP
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+  cat > "$u/5uf-vnc.service" <<EOF
+[Unit]
+Description=VNC view of the 5UF virtual display (port $VNC_PORT)
+Requires=5uf-xvfb.service
+After=5uf-xvfb.service
+
+[Service]
+ExecStart=/usr/bin/x11vnc -display $DISPLAY_NUM -rfbport $VNC_PORT -rfbauth %h/.vnc/passwd -forever -shared -noxdamage -quiet
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable 5uf-xvfb.service 5uf-vpn.service 5uf-vnc.service >/dev/null 2>&1
+  stop_5uf
+  systemctl --user restart 5uf-xvfb.service
+  systemctl --user restart 5uf-vpn.service 5uf-vnc.service
+  ok "5UF runs at boot on virtual display $DISPLAY_NUM; VNC on port $VNC_PORT"
+}
+
+user_uninstall_autostart() {
+  systemctl --user disable --now 5uf-vpn.service 5uf-vnc.service 5uf-xvfb.service 2>/dev/null || true
+  rm -f "$HOME/.config/systemd/user/"5uf-{xvfb,vpn,vnc}.service
+  systemctl --user daemon-reload
+  ok "Autostart services removed"
+}
+
+my_ip() { ip -4 -br addr show dev "$WAN_IF" 2>/dev/null | awk '{print $3}' | cut -d/ -f1; }
+
+do_status() {
+  step "vpngw-linux status"
+  say "WAN: ${WAN_IF:-?}   LAN: ${LAN_IFS:-?} -> $BR ${LAN_IP}"
+  for i in $WAN_IF $LAN_IFS; do if_info "$i"; done
+  ip -br addr show dev "$BR" 2>/dev/null | sed 's/^/  /' || warn "$BR not found"
+  printf '  services: dnsmasq=%s nat=%s xrdp=%s\n' "$(systemctl is-active dnsmasq 2>/dev/null)" "$(systemctl is-active vpngw-nat 2>/dev/null)" "$(systemctl is-active xrdp 2>/dev/null)"
+  printf '  5UF: xvfb=%s app=%s vnc=%s\n' "$(systemctl --user is-active 5uf-xvfb 2>/dev/null)" "$(systemctl --user is-active 5uf-vpn 2>/dev/null)" "$(systemctl --user is-active 5uf-vnc 2>/dev/null)"
+  if ip link show 5UF_VPN >/dev/null 2>&1; then ok "VPN (TUN 5UF_VPN) is up"; else warn "VPN is not connected"; fi
+  printf '  ip_forward=%s  boot-autostart(linger)=%s\n' "$(sysctl -n net.ipv4.ip_forward)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"
+  say "  test: google=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.google.com || true) baidu=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.baidu.com || true) country=$(curl -s -m 8 https://ipinfo.io/country || true)"
+  say "LAN devices (DHCP leases):"
+  awk '{print "  " $3 "  " $2 "  " $4}' /var/lib/misc/dnsmasq.leases 2>/dev/null || true
+}
+
+final_notes() {
+  local ip; ip="$(my_ip)"
+  step "Done"
+  say "LAN devices plugged into $LAN_IFS get $(echo "$LAN_IP" | sed 's/\.[0-9]*$/.x/') addresses and use the VPN."
+  if ip link show 5UF_VPN >/dev/null 2>&1; then
+    ok "5UF is connected."
+  else
+    say ""
+    say "First time only: log in to 5UF and connect."
+    say "  1. Open VNC: vnc://${ip:-<this machine>}:$VNC_PORT (macOS: Finder > Go > Connect to Server; Windows: any VNC viewer)"
+    say "  2. Log in, pick a server, choose TUN or 'System proxy+TUN' in Settings, and connect."
+    say "  From then on 5UF connects by itself at every boot."
+  fi
+  say "Do not open 5UF inside a remote-desktop (xrdp) session; use VNC to manage it."
+  say "Check later with: vpngw-linux status"
+}
+
+# ---------- commands ----------
+cmd="${1:-}"
+case "$cmd" in
+  _root)
+    [ "$(id -u)" -eq 0 ] || die "internal: needs root"
+    case "${2:-}" in
+      packages) root_packages ;;
+      5uf) root_5uf ;;
+      lan) root_lan ;;
+      linger) root_linger "$3" ;;
+      uninstall) root_uninstall "$3" ;;
+      *) die "internal: unknown root step" ;;
+    esac ;;
+  _patch-autorun) patch_autorun ;;
+  install)
+    [ "$(id -u)" -ne 0 ] || die "Run as your normal user (not with sudo); it will ask for sudo"
+    [ -x "$SELF" ] || die "Install the script to $SELF first (use install.sh)"
+    step "1/6 Choose interfaces"; pick_interfaces
+    sudo -v
+    save_conf
+    step "2/6 Desktop, remote desktop and VNC packages"; sudo "$SELF" _root packages; user_desktop
+    step "3/6 5UF VPN"; sudo "$SELF" _root 5uf
+    step "4/6 LAN (bridge, DHCP/DNS, forwarding, NAT)"; sudo "$SELF" _root lan
+    step "5/6 Start 5UF at boot"; sudo "$SELF" _root linger "$(id -un)"; user_vnc_password; user_autostart
+    step "6/6 Waiting up to 60s for the VPN"
+    for _ in $(seq 1 30); do ip link show 5UF_VPN >/dev/null 2>&1 && break; sleep 2; done
+    final_notes ;;
+  lan)
+    [ "$(id -u)" -ne 0 ] || die "Run as your normal user"
+    pick_interfaces; sudo -v; save_conf; sudo "$SELF" _root lan ;;
+  autostart)
+    [ "$(id -u)" -ne 0 ] || die "Run as your normal user"
+    sudo "$SELF" _root linger "$(id -un)"; user_vnc_password; user_autostart ;;
+  restart-vpn)
+    stop_5uf; systemctl --user start 5uf-vpn.service
+    for _ in $(seq 1 30); do ip link show 5UF_VPN >/dev/null 2>&1 && break; sleep 2; done
+    ip link show 5UF_VPN >/dev/null 2>&1 && ok "VPN is up" || warn "VPN not up yet; check with VNC" ;;
+  status) do_status ;;
+  uninstall)
+    [ "$(id -u)" -ne 0 ] || die "Run as your normal user"
+    user_uninstall_autostart; sudo "$SELF" _root uninstall "$(id -un)"
+    say "5UF itself is still installed (remove with: sudo apt remove vpn5uf)." ;;
+  *) sed -n '2,16p' "$0"; exit 1 ;;
+esac
