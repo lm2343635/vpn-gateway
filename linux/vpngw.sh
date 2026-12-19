@@ -1,21 +1,21 @@
 #!/bin/bash
-# vpngw-linux - turn an Ubuntu box into a LAN gateway behind the 5UF VPN client.
+# vpngw - turn an Ubuntu box into a LAN gateway behind the 5UF VPN client.
 #
 # Usage (as your normal user, NOT with sudo; it asks for sudo itself):
-#   vpngw-linux install      install everything (packages, 5UF, LAN, autostart)
-#   vpngw-linux status       show the gateway status
-#   vpngw-linux lan          (re)apply only the LAN configuration
-#   vpngw-linux autostart    (re)apply only the 5UF autostart services
-#   vpngw-linux restart-vpn  restart the 5UF client (e.g. after changing the WAN port)
-#   vpngw-linux uninstall    remove the LAN configuration and autostart services
+#   vpngw install      install everything (packages, 5UF, LAN, autostart)
+#   vpngw status       show the gateway status
+#   vpngw lan          (re)apply only the LAN configuration
+#   vpngw autostart    (re)apply only the 5UF autostart services
+#   vpngw restart-vpn  restart the 5UF client (e.g. after changing the WAN port)
+#   vpngw uninstall    remove the LAN configuration and autostart services
 #
-# Settings (environment variables, or saved in /etc/vpngw-linux.conf after the first install):
+# Settings (environment variables, or saved in /etc/vpngw.conf after the first install):
 #   WAN_IF="enp1s0f0"  LAN_IFS="enp1s0f1 enp1s0f2"  LAN_IP="192.168.50.1"
 #   FALLBACK_DNS="223.5.5.5"  FIVEUF_DEB_URL="https://..."
 set -euo pipefail
 
-SELF="/usr/local/bin/vpngw-linux"
-CONF="/etc/vpngw-linux.conf"
+SELF="/usr/local/bin/vpngw"
+CONF="/etc/vpngw.conf"
 
 # ---------- settings ----------
 _ENV_WAN_IF="${WAN_IF:-}"; _ENV_LAN_IFS="${LAN_IFS:-}"; _ENV_LAN_IP="${LAN_IP:-}"
@@ -106,7 +106,7 @@ pick_interfaces() {
 
 save_conf() {
   sudo tee "$CONF" >/dev/null <<EOF
-# vpngw-linux settings (written by 'vpngw-linux install')
+# vpngw settings (written by 'vpngw install')
 WAN_IF="$WAN_IF"
 LAN_IFS="$LAN_IFS"
 LAN_IP="$LAN_IP"
@@ -114,7 +114,7 @@ FALLBACK_DNS="$FALLBACK_DNS"
 EOF
 }
 
-# ---------- root steps (run through: sudo vpngw-linux _root <step> <user>) ----------
+# ---------- root steps (run through: sudo vpngw _root <step> <user>) ----------
 root_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
@@ -385,7 +385,7 @@ user_uninstall_autostart() {
 my_ip() { ip -4 -br addr show dev "$WAN_IF" 2>/dev/null | awk '{print $3}' | cut -d/ -f1; }
 
 do_status() {
-  step "vpngw-linux status"
+  step "vpngw status"
   say "WAN: ${WAN_IF:-?}   LAN: ${LAN_IFS:-?} -> $BR ${LAN_IP}"
   for i in $WAN_IF $LAN_IFS; do if_info "$i"; done
   ip -br addr show dev "$BR" 2>/dev/null | sed 's/^/  /' || warn "$BR not found"
@@ -412,7 +412,7 @@ final_notes() {
     say "  From then on 5UF connects by itself at every boot."
   fi
   say "Do not open 5UF inside a remote-desktop (xrdp) session; use VNC to manage it."
-  say "Check later with: vpngw-linux status"
+  say "Check later with: vpngw status"
 }
 
 # ---------- commands ----------

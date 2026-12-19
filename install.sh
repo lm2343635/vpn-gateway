@@ -1,15 +1,15 @@
 #!/bin/bash
-# vpn-gateway one-line installer / manager
+# vpn-gateway one-line installer. Detects the OS and runs the matching installer.
 #   curl -fsSL https://raw.githubusercontent.com/lm2343635/vpn-gateway/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/lm2343635/vpn-gateway/main/install.sh | bash -s -- stop
+#   curl -fsSL https://raw.githubusercontent.com/lm2343635/vpn-gateway/main/install.sh | bash -s -- status
 set -euo pipefail
 RAW="https://raw.githubusercontent.com/lm2343635/vpn-gateway/main"
-ACTION="${1:-install}"
-tmp="$(mktemp -d /tmp/vpngw.XXXXXX)"
-trap 'rm -rf "$tmp"' EXIT
-echo "Downloading vpngw.sh ..."
-curl -fsSL "$RAW/vpngw.sh" -o "$tmp/vpngw.sh"
-bash -n "$tmp/vpngw.sh"
-[ "$(uname)" = "Darwin" ] || { echo "macOS only"; exit 1; }
-if [ "$(id -u)" -ne 0 ]; then echo "Administrator rights required. Enter your login password:"; fi
-sudo /bin/bash "$tmp/vpngw.sh" "$ACTION" < /dev/tty
+
+case "$(uname -s)" in
+  Darwin) platform=macos ;;
+  Linux)  platform=linux ;;
+  *) echo "Unsupported system: $(uname -s). macOS and Ubuntu/Debian Linux are supported." >&2; exit 1 ;;
+esac
+
+echo "Detected $platform."
+curl -fsSL "$RAW/$platform/install.sh" | bash -s -- "$@"

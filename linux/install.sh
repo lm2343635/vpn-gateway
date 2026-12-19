@@ -5,7 +5,7 @@
 set -euo pipefail
 
 RAW="https://raw.githubusercontent.com/lm2343635/vpn-gateway/main"
-DEST="/usr/local/bin/vpngw-linux"
+DEST="/usr/local/bin/vpngw"
 ACTION="${1:-install}"
 
 [ "$(id -u)" -ne 0 ] || { echo "Run as your normal user (not root / sudo). The script asks for sudo when needed." >&2; exit 1; }
@@ -14,10 +14,10 @@ command -v curl >/dev/null || { echo "curl is required: sudo apt-get install -y 
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL "$RAW/linux/vpngw-linux.sh" -o "$tmp/vpngw-linux.sh"
-bash -n "$tmp/vpngw-linux.sh"
+curl -fsSL "$RAW/linux/vpngw.sh" -o "$tmp/vpngw.sh"
+bash -n "$tmp/vpngw.sh"
 
 echo "Installing $DEST (sudo password may be requested)..."
-sudo install -m 755 "$tmp/vpngw-linux.sh" "$DEST" < /dev/tty
+sudo install -m 755 "$tmp/vpngw.sh" "$DEST" < /dev/tty
 
 exec "$DEST" "$ACTION" < /dev/tty

@@ -50,11 +50,11 @@ Use VNC, not remote desktop, to manage 5UF. Opening a second copy of 5UF inside 
 ## Commands
 
 ```bash
-vpngw-linux status
+vpngw status
 ```
 
 ```bash
-vpngw-linux restart-vpn
+vpngw restart-vpn
 ```
 
 | Command | What it does |
@@ -66,7 +66,7 @@ vpngw-linux restart-vpn
 | `restart-vpn` | Restarts 5UF. Needed after the WAN port or WAN address changes |
 | `uninstall` | Removes the LAN setup and boot services. 5UF itself stays installed |
 
-Run them as your normal user; they ask for sudo when needed. Choices are saved in `/etc/vpngw-linux.conf`. You can also set `WAN_IF`, `LAN_IFS`, `LAN_IP` and `FALLBACK_DNS` as environment variables.
+Run them as your normal user; they ask for sudo when needed. Choices are saved in `/etc/vpngw.conf`. You can also set `WAN_IF`, `LAN_IFS`, `LAN_IP` and `FALLBACK_DNS` as environment variables.
 
 ## How it works
 
@@ -90,8 +90,8 @@ Files created:
 ## Troubleshooting
 
 - **No link light on a port**: some NICs (e.g. Intel X550) power down a port that is administratively down. It lights up once the port is configured as WAN or LAN.
-- **LAN devices are online but not through the VPN**: run `vpngw-linux status`. If the WAN port or address changed, run `vpngw-linux restart-vpn`.
+- **LAN devices are online but not through the VPN**: run `vpngw status`. If the WAN port or address changed, run `vpngw restart-vpn`.
 - **A node stops working**: open VNC and pick another server in 5UF.
-- **After updating 5UF**: the update replaces the core and removes its root permission. Run `vpngw-linux install` again.
+- **After updating 5UF**: the update replaces the core and removes its root permission. Run `vpngw install` again.
 - **Remote desktop shows a black screen**: log out of the old session, or end it with `pkill -u $USER xfce4-session`, then reconnect.
 - **Power failure**: enable "Restore on AC power loss" in the BIOS so the box boots by itself.
