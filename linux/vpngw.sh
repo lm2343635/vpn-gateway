@@ -12,18 +12,25 @@
 # Settings (environment variables, or saved in /etc/vpngw.conf after the first install):
 #   WAN_IF="enp1s0f0"  LAN_IFS="enp1s0f1 enp1s0f2"  LAN_IP="192.168.50.1"
 #   FALLBACK_DNS="223.5.5.5"  FIVEUF_DEB_URL="https://..."
+#   VPNGW_DESKTOP=auto|1|0   1 = also install XFCE + xrdp remote desktop; 0 = VNC only
+#                            (Xvfb + 5UF + x11vnc); auto (default) = 1 only with >= 2 GB RAM
 set -euo pipefail
 
 SELF="/usr/local/bin/vpngw"
 CONF="/etc/vpngw.conf"
 
 # ---------- settings ----------
-_ENV_WAN_IF="${WAN_IF:-}"; _ENV_LAN_IFS="${LAN_IFS:-}"; _ENV_LAN_IP="${LAN_IP:-}"
+_ENV_WAN_IF="${WAN_IF:-}"; _ENV_LAN_IFS="${LAN_IFS:-}"; _ENV_LAN_IP="${LAN_IP:-}"; _ENV_DESKTOP="${VPNGW_DESKTOP:-}"
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 WAN_IF="${_ENV_WAN_IF:-${WAN_IF:-}}"
 LAN_IFS="${_ENV_LAN_IFS:-${LAN_IFS:-}}"
 LAN_IP="${_ENV_LAN_IP:-${LAN_IP:-192.168.50.1}}"
+VPNGW_DESKTOP="${_ENV_DESKTOP:-${VPNGW_DESKTOP:-auto}}"
+if [ "$VPNGW_DESKTOP" = auto ]; then
+  # MemTotal of a "2 GB" box is a bit under 2 GiB, so the cut-off is 1.75 GiB
+  if [ "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" -ge 1835008 ]; then VPNGW_DESKTOP=1; else VPNGW_DESKTOP=0; fi
+fi
 FALLBACK_DNS="${FALLBACK_DNS:-223.5.5.5}"
 CLASH_DNS="127.0.0.1#1053"
 WAN_METRIC=50
@@ -111,6 +118,7 @@ WAN_IF="$WAN_IF"
 LAN_IFS="$LAN_IFS"
 LAN_IP="$LAN_IP"
 FALLBACK_DNS="$FALLBACK_DNS"
+VPNGW_DESKTOP="$VPNGW_DESKTOP"
 EOF
 }
 
@@ -118,11 +126,16 @@ EOF
 root_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
-  # Desktop for remote desktop (xrdp needs xorgxrdp + Xorg; they are only "recommends")
-  apt-get install -y xfce4 xfce4-terminal dbus-x11 xrdp xorgxrdp xserver-xorg-core \
-                     xvfb x11vnc curl python3 nftables
-  adduser xrdp ssl-cert >/dev/null 2>&1 || true
-  systemctl restart xrdp || true
+  if [ "$VPNGW_DESKTOP" = 1 ]; then
+    # Desktop for remote desktop (xrdp needs xorgxrdp + Xorg; they are only "recommends")
+    apt-get install -y xfce4 xfce4-terminal dbus-x11 xrdp xorgxrdp xserver-xorg-core \
+                       xvfb x11vnc curl python3 nftables
+    adduser xrdp ssl-cert >/dev/null 2>&1 || true
+    systemctl restart xrdp || true
+  else
+    # VNC only: 5UF runs on Xvfb and is managed over x11vnc; no desktop, saves RAM and disk
+    apt-get install -y --no-install-recommends xvfb x11vnc xauth curl ca-certificates python3 nftables
+  fi
 }
 
 root_5uf() {
@@ -272,6 +285,7 @@ root_uninstall() {
 
 # ---------- user steps ----------
 user_desktop() {
+  [ "$VPNGW_DESKTOP" = 1 ] || return 0
   echo startxfce4 > "$HOME/.xsession"
 }
 
@@ -389,7 +403,8 @@ do_status() {
   say "WAN: ${WAN_IF:-?}   LAN: ${LAN_IFS:-?} -> $BR ${LAN_IP}"
   for i in $WAN_IF $LAN_IFS; do if_info "$i"; done
   ip -br addr show dev "$BR" 2>/dev/null | sed 's/^/  /' || warn "$BR not found"
-  printf '  services: dnsmasq=%s nat=%s xrdp=%s\n' "$(systemctl is-active dnsmasq 2>/dev/null)" "$(systemctl is-active vpngw-nat 2>/dev/null)" "$(systemctl is-active xrdp 2>/dev/null)"
+  printf '  services: dnsmasq=%s nat=%s' "$(systemctl is-active dnsmasq 2>/dev/null)" "$(systemctl is-active vpngw-nat 2>/dev/null)"
+  if [ "$VPNGW_DESKTOP" = 1 ]; then printf ' xrdp=%s\n' "$(systemctl is-active xrdp 2>/dev/null)"; else printf ' (VNC-only, no desktop)\n'; fi
   printf '  5UF: xvfb=%s app=%s vnc=%s\n' "$(systemctl --user is-active 5uf-xvfb 2>/dev/null)" "$(systemctl --user is-active 5uf-vpn 2>/dev/null)" "$(systemctl --user is-active 5uf-vnc 2>/dev/null)"
   if ip link show 5UF_VPN >/dev/null 2>&1; then ok "VPN (TUN 5UF_VPN) is up"; else warn "VPN is not connected"; fi
   printf '  ip_forward=%s  boot-autostart(linger)=%s\n' "$(sysctl -n net.ipv4.ip_forward)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"
@@ -411,7 +426,7 @@ final_notes() {
     say "  2. Log in, pick a server, choose TUN or 'System proxy+TUN' in Settings, and connect."
     say "  From then on 5UF connects by itself at every boot."
   fi
-  say "Do not open 5UF inside a remote-desktop (xrdp) session; use VNC to manage it."
+  [ "$VPNGW_DESKTOP" = 1 ] && say "Do not open 5UF inside a remote-desktop (xrdp) session; use VNC to manage it."
   say "Check later with: vpngw status"
 }
 
@@ -435,6 +450,7 @@ case "$cmd" in
     step "1/6 Choose interfaces"; pick_interfaces
     sudo -v
     save_conf
+    if [ "$VPNGW_DESKTOP" = 1 ]; then say "Mode: desktop (XFCE + xrdp) + VNC"; else say "Mode: VNC only (no desktop; set VPNGW_DESKTOP=1 to add XFCE + xrdp)"; fi
     step "2/6 Desktop, remote desktop and VNC packages"; sudo "$SELF" _root packages; user_desktop
     step "3/6 5UF VPN"; sudo "$SELF" _root 5uf
     step "4/6 LAN (bridge, DHCP/DNS, forwarding, NAT)"; sudo "$SELF" _root lan

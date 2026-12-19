@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/lm2343635/vpn-gateway/main/linux/in
 The installer:
 
 1. Lists the network ports and asks which is the WAN, which are the LAN, and the LAN address (default `192.168.50.1`). The defaults are the port with the current default route as the WAN and all other ports as the LAN.
-2. Installs XFCE, xrdp (remote desktop), Xvfb and x11vnc.
+2. Installs Xvfb and x11vnc. On boxes with 2 GB of RAM or more it also installs XFCE and xrdp (remote desktop). Smaller boxes get VNC only, which is all 5UF needs. Override with `VPNGW_DESKTOP=1` (desktop) or `VPNGW_DESKTOP=0` (VNC only), e.g. `curl -fsSL .../install.sh | VPNGW_DESKTOP=0 bash`.
 3. Downloads and installs 5UF VPN from the official site, and lets its core create the TUN device without a password prompt.
 4. Sets up the LAN: a `br0` bridge, DHCP and DNS (dnsmasq), IP forwarding and NAT (nftables).
 5. Makes 5UF start at boot on a virtual display, viewable over VNC on port 5900. It asks you to choose a VNC password.
@@ -45,7 +45,7 @@ It asks for your sudo password. Running it again is safe; it keeps your saved ch
 
 From then on, 5UF connects by itself at every boot, and the gateway works with nobody logged in.
 
-Use VNC, not remote desktop, to manage 5UF. Opening a second copy of 5UF inside an xrdp session conflicts with the one already running.
+Use VNC, not remote desktop (if installed), to manage 5UF. Opening a second copy of 5UF inside an xrdp session conflicts with the one already running.
 
 ## Commands
 
