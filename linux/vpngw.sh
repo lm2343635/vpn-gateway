@@ -149,7 +149,8 @@ root_5uf() {
     esac
     tmp="$(mktemp -d)"; chmod 755 "$tmp"
     say "Downloading 5UF VPN ($arch) ..."
-    curl -fL --retry 3 -o "$tmp/5uf.deb" "$url"
+    # The download (~60 MB) is often slow or reset from China; retry and resume where it stopped
+    curl -fL --retry 10 --retry-all-errors --retry-delay 3 -C - -o "$tmp/5uf.deb" "$url"
     dpkg-deb -I "$tmp/5uf.deb" >/dev/null || die "The download is not a valid .deb package"
     chmod 644 "$tmp/5uf.deb"
     apt-get install -y "$tmp/5uf.deb"
