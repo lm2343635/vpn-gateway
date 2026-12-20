@@ -14,6 +14,8 @@
 #   FALLBACK_DNS="223.5.5.5"  FIVEUF_DEB_URL="https://..."
 #   VPNGW_DESKTOP=auto|1|0   1 = also install XFCE + xrdp remote desktop; 0 = VNC only
 #                            (Xvfb + 5UF + x11vnc); auto (default) = 1 only with >= 2 GB RAM
+#   VPNGW_GUI_PAUSE=1|0      1 (default) = pause the 5UF window while the VPN is up and no VNC
+#                            viewer is connected (it keeps redrawing and eats the CPU otherwise)
 set -euo pipefail
 
 SELF="/usr/local/bin/vpngw"
@@ -32,6 +34,7 @@ if [ "$VPNGW_DESKTOP" = auto ]; then
   if [ "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" -ge 1835008 ]; then VPNGW_DESKTOP=1; else VPNGW_DESKTOP=0; fi
 fi
 FALLBACK_DNS="${FALLBACK_DNS:-223.5.5.5}"
+VPNGW_GUI_PAUSE="${VPNGW_GUI_PAUSE:-1}"
 CLASH_DNS="127.0.0.1#1053"
 WAN_METRIC=50
 BR="br0"
@@ -119,6 +122,7 @@ LAN_IFS="$LAN_IFS"
 LAN_IP="$LAN_IP"
 FALLBACK_DNS="$FALLBACK_DNS"
 VPNGW_DESKTOP="$VPNGW_DESKTOP"
+VPNGW_GUI_PAUSE="$VPNGW_GUI_PAUSE"
 EOF
 }
 
@@ -299,7 +303,31 @@ user_vnc_password() {
   chmod 600 "$HOME/.vnc/passwd"
 }
 
+# ---------- pausing the 5UF window ----------
+# On Xvfb the Flutter window is drawn in software and keeps redrawing, which takes most of a
+# small CPU. The VPN itself runs in 5UFClashCore, a separate process, so the window (wufclub)
+# can be frozen with SIGSTOP while nobody looks at it, and thawed with SIGCONT.
+gui_pid()     { pgrep -u "$(id -u)" -x wufclub | head -n1; }
+gui_resume()  { local p; p="$(gui_pid)"; [ -z "$p" ] || kill -CONT "$p" 2>/dev/null || true; }
+gui_paused()  { local p; p="$(gui_pid)"; [ -n "$p" ] && [ "$(ps -o state= -p "$p" | tr -d ' ')" = T ]; }
+vnc_viewers() { ss -Htn state established "( sport = :$VNC_PORT )" 2>/dev/null | grep -c . || true; }
+
+gui_watch() { # runs as the 5uf-guipause user service
+  local up=0 p
+  while sleep 10; do
+    p="$(gui_pid)"; [ -n "$p" ] || { up=0; continue; }
+    if [ "$VPNGW_GUI_PAUSE" != 1 ] || ! ip link show 5UF_VPN >/dev/null 2>&1 || [ "$(vnc_viewers)" -gt 0 ]; then
+      # VPN down (let 5UF reconnect), someone is watching, or pausing is off: keep it running
+      up=0; kill -CONT "$p" 2>/dev/null || true
+    else
+      # pause after the VPN has been up with nobody watching for 30s
+      up=$((up + 1)); [ "$up" -lt 3 ] || kill -STOP "$p" 2>/dev/null || true
+    fi
+  done
+}
+
 stop_5uf() {
+  gui_resume
   systemctl --user stop 5uf-vpn.service 2>/dev/null || true
   pkill -TERM -x wufclub 2>/dev/null || true
   local n; for n in 1 2 3 4 5; do pgrep -x wufclub >/dev/null || break; sleep 1; done
@@ -375,24 +403,39 @@ Requires=5uf-xvfb.service
 After=5uf-xvfb.service
 
 [Service]
-ExecStart=/usr/bin/x11vnc -display $DISPLAY_NUM -rfbport $VNC_PORT -rfbauth %h/.vnc/passwd -forever -shared -noxdamage -quiet
+ExecStart=/usr/bin/x11vnc -display $DISPLAY_NUM -rfbport $VNC_PORT -rfbauth %h/.vnc/passwd -forever -shared -noxdamage -quiet -afteraccept "$SELF _gui-resume"
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=default.target
 EOF
+  cat > "$u/5uf-guipause.service" <<EOF
+[Unit]
+Description=Pause the 5UF window while the VPN is up and no VNC viewer is connected
+After=5uf-vpn.service
+
+[Service]
+ExecStart=$SELF _gui-watch
+ExecStopPost=-$SELF _gui-resume
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
   systemctl --user daemon-reload
-  systemctl --user enable 5uf-xvfb.service 5uf-vpn.service 5uf-vnc.service >/dev/null 2>&1
+  systemctl --user enable 5uf-xvfb.service 5uf-vpn.service 5uf-vnc.service 5uf-guipause.service >/dev/null 2>&1
+  systemctl --user stop 5uf-guipause.service 2>/dev/null || true
   stop_5uf
   systemctl --user restart 5uf-xvfb.service
-  systemctl --user restart 5uf-vpn.service 5uf-vnc.service
+  systemctl --user restart 5uf-vpn.service 5uf-vnc.service 5uf-guipause.service
   ok "5UF runs at boot on virtual display $DISPLAY_NUM; VNC on port $VNC_PORT"
 }
 
 user_uninstall_autostart() {
-  systemctl --user disable --now 5uf-vpn.service 5uf-vnc.service 5uf-xvfb.service 2>/dev/null || true
-  rm -f "$HOME/.config/systemd/user/"5uf-{xvfb,vpn,vnc}.service
+  systemctl --user disable --now 5uf-guipause.service 5uf-vpn.service 5uf-vnc.service 5uf-xvfb.service 2>/dev/null || true
+  rm -f "$HOME/.config/systemd/user/"5uf-{xvfb,vpn,vnc,guipause}.service
   systemctl --user daemon-reload
   ok "Autostart services removed"
 }
@@ -406,7 +449,7 @@ do_status() {
   ip -br addr show dev "$BR" 2>/dev/null | sed 's/^/  /' || warn "$BR not found"
   printf '  services: dnsmasq=%s nat=%s' "$(systemctl is-active dnsmasq 2>/dev/null)" "$(systemctl is-active vpngw-nat 2>/dev/null)"
   if [ "$VPNGW_DESKTOP" = 1 ]; then printf ' xrdp=%s\n' "$(systemctl is-active xrdp 2>/dev/null)"; else printf ' (VNC-only, no desktop)\n'; fi
-  printf '  5UF: xvfb=%s app=%s vnc=%s\n' "$(systemctl --user is-active 5uf-xvfb 2>/dev/null)" "$(systemctl --user is-active 5uf-vpn 2>/dev/null)" "$(systemctl --user is-active 5uf-vnc 2>/dev/null)"
+  printf '  5UF: xvfb=%s app=%s vnc=%s window=%s (VNC viewers: %s)\n' "$(systemctl --user is-active 5uf-xvfb 2>/dev/null)" "$(systemctl --user is-active 5uf-vpn 2>/dev/null)" "$(systemctl --user is-active 5uf-vnc 2>/dev/null)" "$(if gui_paused; then echo paused; elif [ -n "$(gui_pid)" ]; then echo running; else echo none; fi)" "$(vnc_viewers)"
   if ip link show 5UF_VPN >/dev/null 2>&1; then ok "VPN (TUN 5UF_VPN) is up"; else warn "VPN is not connected"; fi
   printf '  ip_forward=%s  boot-autostart(linger)=%s\n' "$(sysctl -n net.ipv4.ip_forward)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"
   say "  test: google=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.google.com || true) baidu=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.baidu.com || true) country=$(curl -s -m 8 https://ipinfo.io/country || true)"
@@ -445,6 +488,8 @@ case "$cmd" in
       *) die "internal: unknown root step" ;;
     esac ;;
   _patch-autorun) patch_autorun ;;
+  _gui-watch) gui_watch ;;
+  _gui-resume) gui_resume ;;
   install)
     [ "$(id -u)" -ne 0 ] || die "Run as your normal user (not with sudo); it will ask for sudo"
     [ -x "$SELF" ] || die "Install the script to $SELF first (use install.sh)"
