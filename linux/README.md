@@ -74,8 +74,8 @@ Run them as your normal user; they ask for sudo when needed. Choices are saved i
 - **Keeping 5UF's routes**: a systemd-networkd drop-in sets `ManageForeignRoutingPolicyRules=no` and `ManageForeignRoutes=no`. Without it, any networkd restart deletes 5UF's rules and the LAN silently stops using the VPN.
 - **DNS**: dnsmasq on `br0` forwards to the Clash DNS on `127.0.0.1:1053` (fake-IP), with a public resolver (`223.5.5.5`) as fallback when 5UF is not running.
 - **NAT**: nftables masquerades LAN traffic leaving any interface except `br0`, and clamps TCP MSS to the path MTU.
-- **Boot**: `loginctl enable-linger` plus four systemd user services: `5uf-xvfb` (virtual display `:99`), `5uf-vpn` (the 5UF app), `5uf-vnc` (x11vnc) and `5uf-guipause`. Before each start, the script turns on 5UF's "connect on launch" setting in `~/.local/share/com.top.wuf.wufclub/shared_preferences.json`.
-- **Pausing the 5UF window**: on a virtual display the 5UF window (Flutter) is drawn in software and keeps redrawing, which can take most of a small CPU and slow the VPN down. The VPN itself runs in a separate process (`5UFClashCore`), so `5uf-guipause` freezes the window (SIGSTOP) once the VPN has been up for 30 seconds with no VNC viewer connected. It is thawed the moment a VNC viewer connects, and whenever the VPN goes down so 5UF can reconnect. `vpngw status` shows `window=paused` or `running`. Turn it off with `VPNGW_GUI_PAUSE=0` in `/etc/vpngw.conf`, then run `vpngw autostart`.
+- **Boot**: `loginctl enable-linger` plus three systemd user services: `5uf-xvfb` (virtual display `:99`), `5uf-vpn` (the 5UF app) and `5uf-vnc` (x11vnc). Before each start, the script turns on 5UF's "connect on launch" setting in `~/.local/share/com.top.wuf.wufclub/shared_preferences.json`.
+- **CPU use of the 5UF window**: on a virtual display the 5UF window (Flutter) is drawn in software and redraws all the time, which can take most of a small CPU and slow the VPN down. The VPN itself runs in a separate process (`5UFClashCore`). The `vpngw-gui-limit` system service keeps the window at idle priority (`SCHED_IDLE`) on one CPU, and the core at normal priority on all CPUs. The window still works over VNC, just more slowly while the CPU is busy. Turn it off with `VPNGW_GUI_LIMIT=0` in `/etc/vpngw.conf`, then run `vpngw autostart`. (Pausing the window instead does not work: the core stops forwarding once the window stops reading its messages.)
 
 Files created:
 
@@ -93,7 +93,6 @@ Files created:
 - **No link light on a port**: some NICs (e.g. Intel X550) power down a port that is administratively down. It lights up once the port is configured as WAN or LAN.
 - **LAN devices are online but not through the VPN**: run `vpngw status`. If the WAN port or address changed, run `vpngw restart-vpn`.
 - **A node stops working**: open VNC and pick another server in 5UF.
-- **The 5UF window looks frozen right after connecting over VNC**: it was paused; it resumes within a moment of the viewer connecting. If not, run `systemctl --user restart 5uf-guipause`.
 - **After updating 5UF**: the update replaces the core and removes its root permission. Run `vpngw install` again.
 - **Remote desktop shows a black screen**: log out of the old session, or end it with `pkill -u $USER xfce4-session`, then reconnect.
 - **Power failure**: enable "Restore on AC power loss" in the BIOS so the box boots by itself.
