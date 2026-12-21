@@ -59,7 +59,8 @@ vpngw restart-vpn
 
 | Command | What it does |
 |---|---|
-| `status` | Shows ports, bridge, services, VPN state, a connectivity test and DHCP clients |
+| `status` | Shows ports, bridge, services, VPN state, a connectivity test and LAN devices |
+| `clients` | Lists LAN devices (see below) |
 | `install` | Runs the full install again |
 | `lan` | Asks for the ports again and re-applies only the LAN setup |
 | `autostart` | Re-applies only the 5UF boot services |
@@ -67,6 +68,38 @@ vpngw restart-vpn
 | `uninstall` | Removes the LAN setup and boot services. 5UF itself stays installed |
 
 Run them as your normal user; they ask for sudo when needed. Choices are saved in `/etc/vpngw.conf`. You can also set `WAN_IF`, `LAN_IFS`, `LAN_IP` and `FALLBACK_DNS` as environment variables.
+
+### Seeing the devices on the LAN
+
+```bash
+sudo vpngw clients
+```
+
+```
+IP              NAME        MAC                PORT      STATUS   LEASE     CONNS  DOWN/s  UP/s
+192.168.50.134  PC-10       aa:bb:cc:00:00:01  enp1s0f1  online   11h06m    41     10.0M   80k
+192.168.50.20   -           aa:bb:cc:00:00:09  enp1s0f2  online   no lease  3      0       0
+192.168.50.150  iPhone      aa:bb:cc:00:00:02  -         idle     0h49m     0      0       0
+```
+
+It combines:
+
+- **DHCP leases** (`/var/lib/misc/dnsmasq.leases`): name and lease time. A lease stays for 12 hours after a device leaves, so a lease alone does not mean it is online.
+- **ARP state** (`ip neigh show dev br0`): `online` means it talked recently, `idle` means quiet for a while, `offline` means it no longer answers. Devices with a fixed IP and no lease show up here too.
+- **Bridge MAC table** (`bridge fdb show br br0`): which LAN port the device is plugged into.
+- **Connection tracking** (`conntrack -L`, root only): the number of open connections and the download/upload speed over 2 seconds, in bits per second. The first run turns on the kernel's per-connection byte counters, so speed shows from connections opened after that.
+
+Without `sudo` it shows only the first five columns. To keep it on screen: `sudo watch -n 3 vpngw clients`.
+
+For a closer look:
+
+```bash
+sudo conntrack -L -s 192.168.50.134
+```
+
+```bash
+sudo apt install -y iftop && sudo iftop -i br0 -n
+```
 
 ## How it works
 

@@ -25,6 +25,7 @@ Both platforms install a `vpngw` command afterwards:
 | | macOS | Linux |
 |---|---|---|
 | Status | `sudo vpngw status` | `vpngw status` |
+| LAN devices | `sudo vpngw status` (end of output) | `sudo vpngw clients` |
 | Remove | `sudo vpngw uninstall` | `vpngw uninstall` |
 
 To run another action through the one-liner, add it at the end, for example `... | bash -s -- status`.

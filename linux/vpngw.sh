@@ -4,6 +4,7 @@
 # Usage (as your normal user, NOT with sudo; it asks for sudo itself):
 #   vpngw install      install everything (packages, 5UF, LAN, autostart)
 #   vpngw status       show the gateway status
+#   vpngw clients      list LAN devices: IP, name, port, online state (sudo adds connections/speed)
 #   vpngw lan          (re)apply only the LAN configuration
 #   vpngw autostart    (re)apply only the 5UF autostart services
 #   vpngw restart-vpn  restart the 5UF client (e.g. after changing the WAN port)
@@ -133,12 +134,12 @@ root_packages() {
   if [ "$VPNGW_DESKTOP" = 1 ]; then
     # Desktop for remote desktop (xrdp needs xorgxrdp + Xorg; they are only "recommends")
     apt-get install -y xfce4 xfce4-terminal dbus-x11 xrdp xorgxrdp xserver-xorg-core \
-                       xvfb x11vnc curl python3 nftables
+                       xvfb x11vnc curl python3 nftables conntrack
     adduser xrdp ssl-cert >/dev/null 2>&1 || true
     systemctl restart xrdp || true
   else
     # VNC only: 5UF runs on Xvfb and is managed over x11vnc; no desktop, saves RAM and disk
-    apt-get install -y --no-install-recommends xvfb x11vnc xauth curl ca-certificates python3 nftables
+    apt-get install -y --no-install-recommends xvfb x11vnc xauth curl ca-certificates python3 nftables conntrack
   fi
 }
 
@@ -461,8 +462,99 @@ do_status() {
   if ip link show 5UF_VPN >/dev/null 2>&1; then ok "VPN (TUN 5UF_VPN) is up"; else warn "VPN is not connected"; fi
   printf '  ip_forward=%s  boot-autostart(linger)=%s\n' "$(sysctl -n net.ipv4.ip_forward)" "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)"
   say "  test: google=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.google.com || true) baidu=$(curl -s -m 8 -o /dev/null -w '%{http_code}' https://www.baidu.com || true) country=$(curl -s -m 8 https://ipinfo.io/country || true)"
-  say "LAN devices (DHCP leases):"
-  awk '{print "  " $3 "  " $2 "  " $4}' /var/lib/misc/dnsmasq.leases 2>/dev/null || true
+  say "LAN devices:"
+  do_clients | sed 's/^/  /'
+}
+
+# Connection-tracking table (root only). Prints nothing when it cannot be read.
+conntrack_dump() {
+  if command -v conntrack >/dev/null 2>&1; then conntrack -L -f ipv4 2>/dev/null || true
+  elif [ -r /proc/net/nf_conntrack ]; then cat /proc/net/nf_conntrack
+  fi
+}
+
+# One table of LAN devices: DHCP leases + ARP state + bridge port + live connections/speed.
+do_clients() {
+  local tmp sample=2
+  tmp="$(mktemp -d)"
+  cp /var/lib/misc/dnsmasq.leases "$tmp/leases" 2>/dev/null || : > "$tmp/leases"
+  ip -4 neigh show dev "$BR" > "$tmp/neigh" 2>/dev/null || :
+  bridge fdb show br "$BR" > "$tmp/fdb" 2>/dev/null || :
+  : > "$tmp/ct1"; : > "$tmp/ct2"; local ctok=0
+  if [ "$(id -u)" -eq 0 ] && { command -v conntrack >/dev/null 2>&1 || [ -r /proc/net/nf_conntrack ]; }; then
+    ctok=1
+    # per-connection byte counters (off by default in the kernel); needed for the speed columns
+    sysctl -qw net.netfilter.nf_conntrack_acct=1 2>/dev/null || true
+    conntrack_dump > "$tmp/ct1"; sleep "$sample"; conntrack_dump > "$tmp/ct2"
+  fi
+  python3 -I - "$tmp" "${LAN_IP%.*}." "$sample" "$(id -u)" "$ctok" <<'PY' || true
+import os, re, sys, time
+d, prefix, sample, uid, ctok = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], sys.argv[5] == "1"
+def read(n):
+    try: return [l.strip() for l in open(os.path.join(d, n)).read().splitlines()]
+    except OSError: return []
+dev = {}  # mac -> info
+def get(mac):
+    return dev.setdefault(mac.lower(), {"mac": mac.lower(), "ip": "", "name": "", "port": "", "state": "", "lease": ""})
+now = time.time()
+for l in read("leases"):
+    f = l.split()
+    if len(f) >= 4:
+        x = get(f[1]); x["ip"] = f[2]; x["name"] = "" if f[3] == "*" else f[3]
+        left = int(f[0]) - now
+        x["lease"] = "static" if f[0] == "0" else ("expired" if left <= 0 else f"{int(left//3600)}h{int(left%3600//60):02d}m")
+for l in read("neigh"):
+    m = re.match(r"(\S+) lladdr (\S+).*?(\w+)$", l)
+    if m and m.group(1).startswith(prefix):
+        x = get(m.group(2)); x["ip"] = x["ip"] or m.group(1); x["state"] = m.group(3)
+for l in read("fdb"):
+    m = re.match(r"([0-9a-f:]{17}) dev (\S+)", l)
+    if m and "permanent" not in l and m.group(1).lower() in dev:
+        dev[m.group(1).lower()]["port"] = m.group(2)
+def ct(n):
+    out = {}
+    for l in read(n):
+        s = re.search(r"src=(\S+)", l)
+        if not s or not s.group(1).startswith(prefix): continue
+        key = l.split(" packets=")[0] if " packets=" in l else re.sub(r" bytes=\d+", "", l)
+        key = re.sub(r"^\S+\s+\d+\s+(?=\w+\s+\d+)", "", key)          # drop /proc "ipv4 2" prefix
+        key = re.sub(r"^(\w+\s+\d+)\s+\d+\s+", r"\1 ", key)           # drop the timeout counter
+        b = [int(v) for v in re.findall(r"bytes=(\d+)", l)]
+        out[key] = (s.group(1), b[0] if b else 0, b[1] if len(b) > 1 else 0)
+    return out
+c1, c2 = ct("ct1"), ct("ct2")
+have_ct = ctok
+conns, up, down = {}, {}, {}
+for k, (ip, o, r) in c2.items():
+    conns[ip] = conns.get(ip, 0) + 1
+    po, pr = c1.get(k, (ip, 0, 0))[1:]
+    up[ip] = up.get(ip, 0) + max(o - po, 0); down[ip] = down.get(ip, 0) + max(r - pr, 0)
+acct = any(v for v in list(up.values()) + list(down.values())) or any(b for _, b, _ in c2.values())
+def rate(v):
+    v = v * 8 / sample
+    return "-" if not acct else (f"{v/1e6:.1f}M" if v >= 1e6 else f"{v/1e3:.0f}k" if v >= 1e3 else "0")
+def status(x):
+    if conns.get(x["ip"]): return "online"
+    return {"REACHABLE": "online", "DELAY": "online", "PROBE": "online", "STALE": "idle"}.get(x["state"], "offline")
+rows = sorted(dev.values(), key=lambda x: tuple(int(p) for p in x["ip"].split(".")) if x["ip"].count(".") == 3 else (999,))
+order = {"online": 0, "idle": 1, "offline": 2}
+rows.sort(key=lambda x: order[status(x)])
+hdr = ["IP", "NAME", "MAC", "PORT", "STATUS", "LEASE"] + (["CONNS", "DOWN/s", "UP/s"] if have_ct else [])
+tab = [hdr]
+for x in rows:
+    r = [x["ip"] or "?", x["name"] or "-", x["mac"], x["port"] or "-", status(x), x["lease"] or "no lease"]
+    if have_ct: r += [str(conns.get(x["ip"], 0)), rate(down.get(x["ip"], 0)), rate(up.get(x["ip"], 0))]
+    tab.append(r)
+w = [max(len(r[i]) for r in tab) for i in range(len(hdr))]
+for r in tab: print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+on = sum(1 for x in rows if status(x) == "online")
+print(f"\n{len(rows)} device(s), {on} online.", end=" ")
+if uid != "0": print("Run 'sudo vpngw clients' to add connections and speed.")
+elif not ctok: print("Install 'conntrack' for connections and speed: sudo apt install -y conntrack")
+elif not acct: print("Speed shows once traffic flows (connection byte counters were just enabled).")
+else: print(f"Speed is averaged over {sample:g}s, in bits per second.")
+PY
+  rm -rf "$tmp"
 }
 
 final_notes() {
@@ -523,9 +615,10 @@ case "$cmd" in
     for _ in $(seq 1 30); do ip link show 5UF_VPN >/dev/null 2>&1 && break; sleep 2; done
     ip link show 5UF_VPN >/dev/null 2>&1 && ok "VPN is up" || warn "VPN not up yet; check with VNC" ;;
   status) do_status ;;
+  clients) do_clients ;;
   uninstall)
     [ "$(id -u)" -ne 0 ] || die "Run as your normal user"
     user_uninstall_autostart; sudo "$SELF" _root uninstall "$(id -un)"
     say "5UF itself is still installed (remove with: sudo apt remove vpn5uf)." ;;
-  *) sed -n '2,16p' "$0"; exit 1 ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 1 ;;
 esac
